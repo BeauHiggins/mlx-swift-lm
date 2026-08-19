@@ -137,7 +137,28 @@ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
 
     public mutating func next() -> String? {
         let newSegment = tokenizer.decode(tokens: segmentTokens)
-        let new = newSegment.suffix(newSegment.count - segment.count)
+        // ── NEGATIVE SUFFIX TRAPS (backport of upstream 7871b09) ────
+        //
+        // `suffix(newSegment.count - segment.count)` assumes incremental decode
+        // is append-only. It is not. A multi-byte UTF-8 character split across
+        // tokens decodes through intermediate states whose length can SHRINK:
+        // one replacement char, then two, then the finished character. 1 - 2 is
+        // -1, and `suffix(-1)` is a fatal error, not a clamp.
+        //
+        // Observed 2026-08-19 in BeauAdvisor: em-dashes and Turkish text in
+        // streamed output halted the process mid-generation. Under a debugger a
+        // Swift fatal error HALTS rather than crashes, so it presented as a
+        // beachball with an idle main thread, no crash log, and nothing in the
+        // application log — which is why it took a week to find.
+        //
+        // Upstream fixed this in 7871b09 (2026-08-17) for a different symptom:
+        // when the delta is exactly 0 the same expression silently DROPS the
+        // newly decoded character, corrupting guided-generation JSON. Same
+        // broken assumption, two failure modes. This is their fix, verbatim,
+        // backported to the revision we can build against — 7871b09 itself
+        // requires mlx-swift 0.31.6, which needs Swift tools 6.3.0.
+        let common = newSegment.commonPrefix(with: segment)
+        let new = newSegment.dropFirst(common.count)
 
         // if the new segment ends with REPLACEMENT CHARACTER this means
         // that the token didn't produce a complete unicode character
